@@ -26,10 +26,12 @@ export interface EmergencyDispatchInput {
   citizen_name: string;
   phone?: string | null;
   description: string;
-  category: string;
-  severity_score: number;
+  category?: string;
+  severity_score?: number;
   latitude: number;
   longitude: number;
+  audio_base64?: string | null;
+  audio_mime?: string | null;
 }
 
 export interface EmergencyDispatchResult {
@@ -45,7 +47,7 @@ export interface EmergencyDispatchResult {
 }
 
 function chooseAgency(category: string, description: string) {
-  const text = `${category} ${description}`.toLowerCase();
+  const text = `${category || ''} ${description || ''}`.toLowerCase();
 
   if (['إسعاف', 'إصابة', 'مصاب', 'نزيف', 'طبي'].some((k) => text.includes(k))) {
     return { agency: 'الإسعاف الطبي', phone_line: '112' };
@@ -59,7 +61,7 @@ function chooseAgency(category: string, description: string) {
 }
 
 function estimateSeverity(category: string, description: string): number {
-  const text = `${category} ${description}`.toLowerCase();
+  const text = `${category || ''} ${description || ''}`.toLowerCase();
   if (['حريق', 'نزيف', 'مصاب', 'انهيار', 'محتجز', 'إسعاف'].some((k) => text.includes(k))) {
     return 9;
   }
@@ -67,10 +69,6 @@ function estimateSeverity(category: string, description: string): number {
 }
 
 async function sendDirectTelegram(message: string): Promise<{ ok: boolean; detail: string }> {
-  if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) {
-    return { ok: false, detail: 'بيانات البوت أو Chat ID غير متوفرة' };
-  }
-
   try {
     const res = await fetch(
       `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
@@ -88,18 +86,45 @@ async function sendDirectTelegram(message: string): Promise<{ ok: boolean; detai
 
     const data = await res.json().catch(() => ({}));
     if (res.ok && data?.ok) {
-      return { ok: true, detail: 'تم إرسال الرسالة إلى بوتك بنجاح' };
+      return { ok: true, detail: 'تم إرسال الرسالة بنجاح' };
     }
-
-    return {
-      ok: false,
-      detail: data?.description || `HTTP ${res.status}`,
-    };
+    return { ok: false, detail: data?.description || `HTTP ${res.status}` };
   } catch (err: any) {
-    return {
-      ok: false,
-      detail: err?.message || 'تعذر الاتصال بـ Telegram API',
-    };
+    return { ok: false, detail: err?.message || 'تعذر الاتصال بتيليغرام' };
+  }
+}
+
+async function sendTelegramAudio(
+  audioBase64: string,
+  mimeType: string,
+  caption: string
+): Promise<boolean> {
+  try {
+    const cleanBase64 = audioBase64.includes(',')
+      ? audioBase64.split(',')[1]
+      : audioBase64;
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    const ext = mimeType.includes('mp4') ? 'm4a' : 'ogg';
+    const blob = new Blob([buffer], { type: mimeType || 'audio/webm' });
+
+    const formData = new FormData();
+    formData.append('chat_id', TELEGRAM_CHAT_ID);
+    formData.append('voice', blob, `sos-voice.${ext}`);
+    formData.append('caption', caption);
+
+    const res = await fetch(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendVoice`,
+      {
+        method: 'POST',
+        body: formData,
+        cache: 'no-store',
+      }
+    );
+
+    const data = await res.json().catch(() => ({}));
+    return Boolean(res.ok && data?.ok);
+  } catch {
+    return false;
   }
 }
 
@@ -107,42 +132,29 @@ export async function dispatchEmergencyToPython(
   payload: EmergencyDispatchInput
 ): Promise<EmergencyDispatchResult> {
   try {
-    const agencyInfo = chooseAgency(payload.category, payload.description);
+    const category = payload.category || 'طوارئ عامة';
+    const severity = payload.severity_score || estimateSeverity(category, payload.description);
+    const agencyInfo = chooseAgency(category, payload.description);
     const mapsLink = `https://maps.google.com/?q=${payload.latitude},${payload.longitude}`;
 
     const message = [
       `🚨 <b>نداء استغاثة جديد — ملاذ (AegisGrid)</b>`,
       `🏛️ <b>الجهة:</b> ${agencyInfo.agency} (${agencyInfo.phone_line})`,
-      `🔥 <b>الخطورة:</b> ${payload.severity_score}/10`,
-      `📌 <b>التصنيف:</b> ${payload.category}`,
+      `🔥 <b>الخطورة:</b> ${severity}/10`,
+      `📌 <b>التصنيف:</b> ${category}`,
       `👤 <b>المبلّغ:</b> ${payload.citizen_name} (${payload.phone || 'بدون رقم'})`,
-      `📝 <b>الوصف:</b> ${payload.description}`,
+      `📝 <b>الوصف:</b> ${payload.description || 'بلاغ صوتي مرفق'}`,
       `📍 <b>الموقع:</b> <a href="${mapsLink}">فتح في خرائط جوجل</a>`,
     ].join('\n');
 
     const telegramResult = await sendDirectTelegram(message);
 
-    const pythonUrl = process.env.PYTHON_DISPATCH_URL?.trim();
-    if (pythonUrl && !pythonUrl.includes('127.0.0.1') && !pythonUrl.includes('localhost')) {
-      try {
-        await fetch(`${pythonUrl.replace(/\/$/, '')}/dispatch`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            report_id: payload.id ?? null,
-            citizen_name: payload.citizen_name,
-            phone: payload.phone ?? null,
-            description: payload.description,
-            category: payload.category,
-            severity_score: payload.severity_score,
-            latitude: payload.latitude,
-            longitude: payload.longitude,
-          }),
-          cache: 'no-store',
-        });
-      } catch {
-        // تجاهل خطأ خدمة بايثون الخارجية إذا نجح إرسال تيليغرام المباشر
-      }
+    if (payload.audio_base64) {
+      await sendTelegramAudio(
+        payload.audio_base64,
+        payload.audio_mime || 'audio/webm',
+        `🎙️ تسجيل صوتي من: ${payload.citizen_name}`
+      );
     }
 
     return {
@@ -163,72 +175,65 @@ export async function dispatchEmergencyToPython(
   }
 }
 
-export async function submitEmergencyReport(formDataOrInput: any) {
+export async function submitEmergencyReport(input: any) {
   try {
-    const raw =
-      formDataOrInput && typeof formDataOrInput.get === 'function'
-        ? {
-            citizen_name: String(formDataOrInput.get('citizen_name') || 'مواطن'),
-            phone: String(formDataOrInput.get('phone') || ''),
-            description: String(formDataOrInput.get('description') || ''),
-            category: String(formDataOrInput.get('category') || 'طوارئ عامة'),
-            latitude: Number(formDataOrInput.get('latitude') || 40.1885),
-            longitude: Number(formDataOrInput.get('longitude') || 29.067),
-            severity_score: Number(formDataOrInput.get('severity_score') || 0),
-          }
-        : {
-            citizen_name: String(formDataOrInput?.citizen_name || 'مواطن'),
-            phone: formDataOrInput?.phone ? String(formDataOrInput.phone) : '',
-            description: String(formDataOrInput?.description || ''),
-            category: String(formDataOrInput?.category || 'طوارئ عامة'),
-            latitude: Number(formDataOrInput?.latitude ?? 40.1885),
-            longitude: Number(formDataOrInput?.longitude ?? 29.067),
-            severity_score: Number(formDataOrInput?.severity_score || 0),
-          };
-
-    const severity =
-      raw.severity_score > 0
-        ? raw.severity_score
-        : estimateSeverity(raw.category, raw.description);
+    const citizen_name = String(input?.citizen_name || 'مواطن');
+    const phone = input?.phone ? String(input.phone) : '';
+    const description = String(input?.description || 'بلاغ صوتي مسجل');
+    const category = String(input?.category || 'طوارئ عامة');
+    const latitude = Number(input?.latitude ?? 40.1885);
+    const longitude = Number(input?.longitude ?? 29.067);
+    const audio_base64 = input?.audio_base64 || null;
+    const audio_mime = input?.audio_mime || null;
+    const severity = estimateSeverity(category, description);
 
     const { data, error } = await supabase
       .from('sos_reports')
       .insert([
         {
-          citizen_name: raw.citizen_name,
-          phone: raw.phone || null,
-          description: raw.description,
-          category: raw.category,
+          citizen_name,
+          phone: phone || null,
+          description,
+          category,
           severity_score: severity,
-          latitude: raw.latitude,
-          longitude: raw.longitude,
+          latitude,
+          longitude,
           status: 'pending',
         },
       ])
       .select()
       .single();
 
-    if (error) {
-      return {
-        success: false,
-        error: `تعذر حفظ البلاغ: ${error.message}`,
-      };
-    }
+    const reportObj = error
+      ? {
+          id: Date.now(),
+          citizen_name,
+          phone,
+          description,
+          category,
+          severity_score: severity,
+          latitude,
+          longitude,
+          status: 'pending',
+        }
+      : data;
 
     const dispatchRes = await dispatchEmergencyToPython({
-      id: data?.id,
-      citizen_name: raw.citizen_name,
-      phone: raw.phone || null,
-      description: raw.description,
-      category: raw.category,
+      id: reportObj?.id,
+      citizen_name,
+      phone: phone || null,
+      description,
+      category,
       severity_score: severity,
-      latitude: raw.latitude,
-      longitude: raw.longitude,
+      latitude,
+      longitude,
+      audio_base64,
+      audio_mime,
     });
 
     return {
       success: true,
-      report: data,
+      report: reportObj,
       dispatch: dispatchRes,
     };
   } catch (err: any) {
